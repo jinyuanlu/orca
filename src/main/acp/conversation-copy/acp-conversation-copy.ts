@@ -39,7 +39,7 @@ export async function copyAcpConversation(
   >,
   input: Pick<
     StructuredAgentSessionConversationCopyInput,
-    'identity' | 'providerSessionId' | 'accountHome' | 'checkpoint'
+    'identity' | 'targetSessionId' | 'providerSessionId' | 'accountHome' | 'checkpoint'
   >,
   options: {
     timeoutMs?: number
@@ -51,6 +51,9 @@ export async function copyAcpConversation(
   const timeout = AbortSignal.timeout(options.timeoutMs ?? ACP_CONVERSATION_COPY_TIMEOUT_MS)
   const signal = options.signal ? AbortSignal.any([timeout, options.signal]) : timeout
   let connection: AcpStructuredConnection | null = null
+  let copySlot:
+    | Awaited<ReturnType<NonNullable<AcpStructuredSessionAdapterDeps['spec']['prepareCopyStore']>>>
+    | undefined
   let result: AiVaultConversationCopy
   let launchEnv: Record<string, string>
   let release: (() => Promise<void>) | undefined
@@ -84,10 +87,21 @@ export async function copyAcpConversation(
       signal.throwIfAborted()
       const processCwd = await waitForPromiseWithSignal(acpProcessCwd(launch), signal)
       signal.throwIfAborted()
+      copySlot = await launch.spec.prepareCopyStore?.({
+        dataDirectory: deps.dataDirectory,
+        sourceSessionId: input.identity.sessionId,
+        targetSessionId: input.targetSessionId,
+        providerSessionId: input.providerSessionId,
+        accountHome: input.accountHome,
+        env: launch.env,
+        antigravityChatAuth: launch.antigravityChatAuth,
+        assertCurrent: () => signal.throwIfAborted()
+      })
+      signal.throwIfAborted()
       connection = acpReleaseWithChild(deps.connect, launch.release)(
         {
           command: launch.command,
-          args: launch.args,
+          args: copySlot ? [...launch.args, ...copySlot.args] : launch.args,
           cwd: processCwd,
           env: launch.env,
           envToDelete: launch.envToDelete
@@ -106,6 +120,13 @@ export async function copyAcpConversation(
       }
       if (sessionId === input.providerSessionId) {
         throw new Error('The agent returned the original conversation instead of a copy.')
+      }
+      if (copySlot) {
+        if (!(await connection.close().catch(() => false))) {
+          throw new Error('Could not stop the copy process before finalizing the conversation.')
+        }
+        connection = null
+        await copySlot.finalize(sessionId)
       }
       const filePath =
         deps.spec.agent === 'omp'
@@ -182,6 +203,7 @@ export async function copyAcpConversation(
         sessionId: input.identity.sessionId
       })
     }
+    await copySlot?.cleanup().catch(() => undefined)
   }
 }
 
