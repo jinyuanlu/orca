@@ -233,7 +233,7 @@ export async function stageAntigravitySessionMigration(
         done = true
         const committedDb = dbResult
         brainSnaps.length = 0
-        dbResult = undefined
+        dbResult = null
         // Clear marker first so an interrupted cleanup never overwrites the live slot on retry.
         await fs.rm(marker, { force: true }).catch(() => undefined)
         if ((await snapDb(srcDir, convId)) === committedDb.snap) {

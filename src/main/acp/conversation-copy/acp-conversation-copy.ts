@@ -58,6 +58,8 @@ export async function copyAcpConversation(
   let launchEnv: Record<string, string>
   let release: (() => Promise<void>) | undefined
   let closeProven = true
+  let connectionExited = false
+  let deferCleanup = false
   try {
     try {
       signal.throwIfAborted()
@@ -111,6 +113,13 @@ export async function copyAcpConversation(
         },
         { clientInfo: acpClientInfo(launch.spec) }
       )
+      connection.onExit(() => {
+        connectionExited = true
+        if (deferCleanup) {
+          deferCleanup = false
+          void copySlot?.cleanup().catch(() => undefined)
+        }
+      })
       options.track(connection)
       const sessionId = await waitForPromiseWithSignal(
         forkAdvertised(connection, input.providerSessionId, launch.cwd, deps.spec.agent),
@@ -213,8 +222,10 @@ export async function copyAcpConversation(
         sessionId: input.identity.sessionId
       })
     }
-    if (closeProven) {
+    if (closeProven || connectionExited) {
       await copySlot?.cleanup().catch(() => undefined)
+    } else if (copySlot) {
+      deferCleanup = true
     }
   }
 }
