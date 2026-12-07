@@ -6,6 +6,12 @@ import type { SessionSearchIndexStore } from '../storage/session-search-store-ty
 
 export type SessionSearchIndexPhase = 'idle' | 'indexing' | 'current' | 'degraded' | 'closed'
 
+export type SessionSearchReconcileOptions = {
+  full?: boolean
+  joinInFlightFull?: boolean
+  includeActive?: boolean
+}
+
 export type SessionSearchIndexStatus = {
   phase: SessionSearchIndexPhase
   /** Rows indexed through the file stat they record. */

@@ -7,6 +7,8 @@ import { extractString } from '../../../../shared/text/trimmed-string'
 import { splitWorktreeIdForFilesystem } from '../../../../shared/worktree/id'
 import type { TranscriptMessage } from '../../transcripts/session-transcript-consumers'
 
+export const ACTIVE_ORCA_JOURNAL_TURN_STALE_MS = 5 * 60_000
+
 export type OrcaJournalDiscoveryRow = {
   sessionId: string
   nativeId: string | null
@@ -14,6 +16,7 @@ export type OrcaJournalDiscoveryRow = {
   cwd: string | null
   mtimeMs: number
   lastSequence: number
+  activeTurn?: boolean
 }
 
 export type OrcaJournalDiscoverValue = {
@@ -52,15 +55,24 @@ export type OrcaJournalCaptureRequest = {
   folderWorkspacePathsById?: Readonly<Record<string, string>>
 }
 
+export type OrcaJournalHasUnsettledRequest = {
+  id: number
+  kind: 'orcaJournalHasUnsettled'
+  dbPath: string
+  nowMs?: number
+}
+
 export type OrcaJournalSqliteRequest =
   | OrcaJournalDiscoverRequest
   | OrcaJournalParseRequest
   | OrcaJournalCaptureRequest
+  | OrcaJournalHasUnsettledRequest
 
 export type OrcaJournalSqliteResponse =
   | { id: number; ok: true; kind: 'orcaJournalDiscover'; value: OrcaJournalDiscoverValue }
   | { id: number; ok: true; kind: 'orcaJournalParse'; value: AiVaultSession | null }
   | { id: number; ok: true; kind: 'orcaJournalCapture'; value: OrcaJournalCaptureValue }
+  | { id: number; ok: true; kind: 'orcaJournalHasUnsettled'; value: boolean }
   | { id: number; ok: false; error: string }
 
 export function isOrcaJournalSqliteRequest(request: {
@@ -69,7 +81,8 @@ export function isOrcaJournalSqliteRequest(request: {
   return (
     request.kind === 'orcaJournalDiscover' ||
     request.kind === 'orcaJournalParse' ||
-    request.kind === 'orcaJournalCapture'
+    request.kind === 'orcaJournalCapture' ||
+    request.kind === 'orcaJournalHasUnsettled'
   )
 }
 

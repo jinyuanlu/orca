@@ -1,3 +1,5 @@
+import { abandonRemoteSessionScanOnCancel } from '../ai-vault/scan-lifecycle/ai-vault-scan-cancellation'
+import { hasUnsettledOrcaJournalTurnsViaWorker } from '../ai-vault/scanners/orca-journal/session-scanner-orca-journal-worker'
 import { withinSessionSearchDeadline } from './session-search-request-deadline'
 import type {
   AiVaultSearchRequest,
@@ -22,6 +24,7 @@ export type SessionSearchInstanceOptions = {
   roots: SessionSearchScanRoots
   resolveRoots?: SessionSearchIndexerOptions['resolveRoots']
   onError?: (error: unknown) => void
+  clock?: SessionSearchIndexerOptions['clock']
   reconcileIntervalMs?: number
   createStore?: SessionSearchStoreFactory
   recentBeforeInitialSweep?: boolean
@@ -32,6 +35,8 @@ type LiveIndex = {
   indexer: SessionSearchIndexer
   readers: SessionSearchReaders
 }
+
+const ACTIVE_SEARCH_CATCHUP_BUDGET_MS = 2_000
 
 /** Replace the writer and readers together, awaiting their exits before reopening or unlinking. */
 export class SessionSearchInstance {
@@ -112,7 +117,10 @@ export class SessionSearchInstance {
         await indexer.retired()
         throw error
       }
-      const cutoff = sessionSearchHistoryCutoffMs(settings.historyDays, Date.now())
+      const cutoff = sessionSearchHistoryCutoffMs(
+        settings.historyDays,
+        this.options.clock?.now() ?? Date.now()
+      )
       const readers = new SessionSearchReaders(this.options.databasePath, cutoff)
       this.live = { indexer, readers }
       void indexer.start().catch(this.onError)
@@ -129,11 +137,52 @@ export class SessionSearchInstance {
     if (!live) {
       return { kind: 'unavailable', reason: this.settings.enabled ? 'not-ready' : 'disabled' }
     }
+    const catchupIncomplete =
+      !request.cursor && !(await this.awaitActiveSearchCatchup(live, signal))
     const response = await live.readers.query(request, scope, signal)
     if (!response.result) {
       throw new Error('Could not search sessions')
     }
-    return response.result
+    return catchupIncomplete && response.result.kind === 'results'
+      ? {
+          ...response.result,
+          truncated: { ...response.result.truncated, freshness: true }
+        }
+      : response.result
+  }
+
+  private async awaitActiveSearchCatchup(live: LiveIndex, signal?: AbortSignal): Promise<boolean> {
+    const dbPath = live.indexer.orcaJournalDbPath ?? this.options.roots.orcaJournalDbPath
+    if (!live.indexer.hasDeferredActiveSessions && !dbPath) {
+      return true
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timeout = new Promise<false>((resolve) => {
+      timer = setTimeout(() => resolve(false), ACTIVE_SEARCH_CATCHUP_BUDGET_MS)
+      timer.unref?.()
+    })
+    const catchup = (async (): Promise<boolean> => {
+      try {
+        const nowMs = this.options.clock?.now() ?? Date.now()
+        const needsCatchup =
+          live.indexer.hasDeferredActiveSessions ||
+          (await hasUnsettledOrcaJournalTurnsViaWorker({ dbPath, nowMs, signal }))
+        if (!needsCatchup) {
+          return true
+        }
+        return await live.indexer.catchUpActive()
+      } catch (error) {
+        if (!signal?.aborted) {
+          this.onError(error)
+        }
+        return false
+      }
+    })()
+    try {
+      return await abandonRemoteSessionScanOnCancel(Promise.race([catchup, timeout]), signal)
+    } finally {
+      clearTimeout(timer)
+    }
   }
   async status(): Promise<AiVaultSearchStatus> {
     const live = this.live

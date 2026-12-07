@@ -114,12 +114,12 @@ describe('AiVaultScannerServiceClient idle retirement policy', () => {
       vi.advanceTimersByTime(600)
       expect(first.sent).not.toContainEqual({ type: 'shutdown' })
 
-      // A periodic pass starting (`idle: false`) pauses retirement mid-pass, and a pass that bumps
-      // generation resets the idle window.
+      // A periodic pass starting (`idle: false`) pauses retirement mid-pass, and settling with a
+      // bumped generation caches the new generation without resetting elapsed idle time.
       first.emit('message', { type: 'searchState', idle: true, status, epoch: epoch1 })
       vi.advanceTimersByTime(300)
       first.emit('message', { type: 'searchState', idle: false, status, epoch: epoch1 })
-      vi.advanceTimersByTime(300)
+      vi.advanceTimersByTime(100)
       expect(first.sent).not.toContainEqual({ type: 'shutdown' })
 
       const updatedStatus = { ...status, generation: status.generation + 1 }
@@ -129,10 +129,10 @@ describe('AiVaultScannerServiceClient idle retirement policy', () => {
         status: updatedStatus,
         epoch: epoch1
       })
-      vi.advanceTimersByTime(250)
+      vi.advanceTimersByTime(50)
       expect(first.sent).not.toContainEqual({ type: 'shutdown' })
 
-      // No-op periodic passes (unchanged generation) pause briefly without resetting elapsed idle time.
+      // No-op periodic passes (unchanged generation) also pause without resetting elapsed idle time.
       first.emit('message', {
         type: 'searchState',
         idle: false,
@@ -146,7 +146,6 @@ describe('AiVaultScannerServiceClient idle retirement policy', () => {
         status: updatedStatus,
         epoch: epoch1
       })
-      vi.advanceTimersByTime(199)
       expect(first.sent).not.toContainEqual({ type: 'shutdown' })
       vi.advanceTimersByTime(1)
       expect(first.sent).toContainEqual({ type: 'shutdown' })
@@ -290,6 +289,118 @@ describe('AiVaultScannerServiceClient idle retirement policy', () => {
       })
       second.emit('message', { type: 'searchState', idle: true, status, epoch: initEpoch(second) })
       vi.advanceTimersByTime(14_999)
+      expect(second.sent).not.toContainEqual({ type: 'shutdown' })
+      vi.advanceTimersByTime(1)
+      expect(second.sent).toContainEqual({ type: 'shutdown' })
+    } finally {
+      client.dispose()
+    }
+  })
+
+  it('retires despite repeated background generation bumps while interactive requests still reset idle time', async () => {
+    vi.useFakeTimers()
+    const children: FakeChild[] = []
+    const client = new AiVaultScannerServiceClient({
+      processFactory: () => {
+        const child = new FakeChild()
+        children.push(child)
+        return fakeProcess(child)
+      },
+      init: () => ({
+        sessionParseCache: null,
+        sessionSearch: {
+          databasePath: '/tmp/search.sqlite',
+          roots: {},
+          settings: { enabled: true, historyDays: null }
+        }
+      }),
+      idleTimeoutMs: 500,
+      backgroundReconcileMs: 2_000
+    })
+
+    try {
+      client.updateSessionSearch({
+        databasePath: '/tmp/search.sqlite',
+        roots: {},
+        settings: { enabled: true, historyDays: null }
+      })
+      const first = children[0]!
+      const epoch = initEpoch(first)
+      const base = { ...settledStatus(), generation: 1 }
+      first.emit('message', {
+        type: 'ready',
+        protocol: AI_VAULT_SERVICE_PROTOCOL_VERSION,
+        pid: 301
+      })
+      first.emit('message', { type: 'searchState', idle: true, status: base, epoch })
+
+      // Repeated background generation bumps every 100ms must not starve the 500ms retirement.
+      for (let i = 1; i <= 4; i++) {
+        vi.advanceTimersByTime(80)
+        first.emit('message', {
+          type: 'searchState',
+          idle: false,
+          status: { ...base, generation: i },
+          epoch
+        })
+        vi.advanceTimersByTime(20)
+        first.emit('message', {
+          type: 'searchState',
+          idle: true,
+          status: { ...base, generation: i + 1 },
+          epoch
+        })
+      }
+      // At t=400ms, enter active pass at t=490ms and cross the 500ms boundary while idle: false.
+      vi.advanceTimersByTime(90)
+      first.emit('message', {
+        type: 'searchState',
+        idle: false,
+        status: { ...base, generation: 5 },
+        epoch
+      })
+      vi.advanceTimersByTime(20)
+      expect(first.sent).not.toContainEqual({ type: 'shutdown' })
+      first.emit('message', {
+        type: 'searchState',
+        idle: true,
+        status: { ...base, generation: 6 },
+        epoch
+      })
+      vi.advanceTimersByTime(0)
+      expect(first.sent).toContainEqual({ type: 'shutdown' })
+
+      // Interactive requests reset the idle window for a fresh 500ms after completion.
+      const pendingScan = client.request({ type: 'request', operation: 'scan', options: {} })
+      expect(children).toHaveLength(2)
+      const second = children[1]!
+      const epoch2 = initEpoch(second)
+      second.emit('message', {
+        type: 'ready',
+        protocol: AI_VAULT_SERVICE_PROTOCOL_VERSION,
+        pid: 302
+      })
+      second.emit('message', { type: 'searchState', idle: true, status: base, epoch: epoch2 })
+      await Promise.resolve()
+      const reqMsg = second.sent.find(
+        (m): m is { type: 'request'; id: number } =>
+          typeof m === 'object' &&
+          m !== null &&
+          'type' in m &&
+          m.type === 'request' &&
+          'id' in m &&
+          typeof m.id === 'number'
+      )!
+      vi.advanceTimersByTime(400)
+      const emptyScan = { sessions: [], issues: [] }
+      second.emit('message', {
+        type: 'result',
+        id: reqMsg.id,
+        operation: 'scan',
+        value: { result: emptyScan, durationMs: 1, work: null }
+      })
+      await expect(pendingScan).resolves.toMatchObject({ result: emptyScan })
+      vi.advanceTimersByTime(499)
       expect(second.sent).not.toContainEqual({ type: 'shutdown' })
       vi.advanceTimersByTime(1)
       expect(second.sent).toContainEqual({ type: 'shutdown' })

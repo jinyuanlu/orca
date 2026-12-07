@@ -238,10 +238,8 @@ export class AiVaultScannerServiceClient {
         const transition = this.sessionSearch.onSearchState(idle, status, epoch)
         if (transition === 'active') {
           this.idleRetirement.pause()
-        } else if (transition !== 'ignored') {
-          if (transition === 'settled-changed') {
-            this.idleRetirement.clear()
-          }
+        } else if (transition === 'settled') {
+          // Background index commits must not reset idle retirement; only interactive work clears it.
           this.scheduleIdleIfNeeded()
         }
       },

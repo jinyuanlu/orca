@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { access, constants } from 'node:fs/promises'
 import { basename, dirname } from 'node:path'
 import type {
@@ -6,7 +7,10 @@ import type {
 } from '../../../../shared/ai-vault/contracts/ai-vault-types'
 import { createAiVaultScopeCwdMatcher } from '../../../../shared/ai-vault/scanning/ai-vault-scope-cwd-match'
 import { isCursorAcpSessionStorePath } from '../../../../shared/ai-vault/session-display/cursor-acp-session-path'
-import { buildOrcaJournalSessionPath } from '../../../../shared/ai-vault/session-display/orca-journal-session-path'
+import {
+  buildOrcaJournalSessionPath,
+  isOrcaJournalSessionPath
+} from '../../../../shared/ai-vault/session-display/orca-journal-session-path'
 import type {
   AiVaultScanOptions,
   FileWithMtime,
@@ -16,11 +20,78 @@ import { scopeOnlyScan } from '../../scope/session-scope-cwd'
 import { isMissingTranscriptPathError } from '../../discovery/session-path-absence'
 import { recordSessionScanIssue, scanIssueTextFromError } from '../../parsing/session-scan-issues'
 import { throwIfAiVaultScanCancelled } from '../../scan-lifecycle/ai-vault-scan-cancellation'
-import type { OrcaJournalDiscoveryRow } from './orca-journal-sqlite-protocol'
+import {
+  ACTIVE_ORCA_JOURNAL_TURN_STALE_MS,
+  type OrcaJournalDiscoveryRow
+} from './orca-journal-sqlite-protocol'
 import { discoverOrcaJournalRowsViaWorker } from './session-scanner-orca-journal-worker'
 
 // Embedded ACP sessions for these providers do not write searchable external transcript files.
 const JOURNAL_PRIMARY_AGENTS = new Set<AiVaultAgent>(['devin', 'cursor'])
+
+type CommittedOrcaJournalFile = {
+  mtimeMs: number
+  revision: number | null
+}
+
+type OrcaJournalDeferralStore = {
+  files(): readonly { path: string; state: string; mtimeMs: number; sizeBytes: number | null }[]
+  indexedFile(path: string, identity: null): { byteOffset: number | null } | null
+}
+
+type ActiveOrcaJournalDeferralContext = {
+  nowMs: number
+  defer: boolean
+  committedFile: (path: string) => CommittedOrcaJournalFile | undefined
+  deferred: boolean
+}
+
+const activeOrcaJournalDeferral = new AsyncLocalStorage<ActiveOrcaJournalDeferralContext>()
+
+/** Defer mid-turn journal reloads during background sweeps; interactive catch-up skips this scope. */
+export async function withDeferredActiveOrcaJournalTurns<T>(
+  options: { nowMs: number; defer?: boolean; store: OrcaJournalDeferralStore } | null,
+  run: () => Promise<T>
+): Promise<{ result: T; deferredActive: boolean }> {
+  if (!options) {
+    return { result: await run(), deferredActive: false }
+  }
+  let committed: Map<string, CommittedOrcaJournalFile> | null = null
+  const context: ActiveOrcaJournalDeferralContext = {
+    nowMs: options.nowMs,
+    defer: options.defer ?? true,
+    committedFile: (path) => {
+      if (!committed) {
+        committed = new Map()
+        for (const row of options.store.files()) {
+          if (row.state !== 'current' || !isOrcaJournalSessionPath(row.path)) {
+            continue
+          }
+          const cursor = options.store.indexedFile(row.path, null)
+          if (
+            cursor !== null &&
+            cursor.byteOffset !== null &&
+            (row.sizeBytes === null || cursor.byteOffset <= row.sizeBytes)
+          ) {
+            committed.set(row.path, { mtimeMs: row.mtimeMs, revision: row.sizeBytes })
+          }
+        }
+      }
+      return committed.get(path)
+    },
+    deferred: false
+  }
+  const result = await activeOrcaJournalDeferral.run(context, run)
+  return { result, deferredActive: context.deferred }
+}
+
+function isActivelyStreamingJournalRow(row: OrcaJournalDiscoveryRow, nowMs: number): boolean {
+  if (!row.activeTurn) {
+    return false
+  }
+  const ageMs = nowMs - row.mtimeMs
+  return ageMs >= -ACTIVE_ORCA_JOURNAL_TURN_STALE_MS && ageMs < ACTIVE_ORCA_JOURNAL_TURN_STALE_MS
+}
 
 type NativePathIndex = {
   hashIds: Set<string>
@@ -155,22 +226,45 @@ export async function orcaJournalDiscoveries(
     list.push(row)
     byAgent.set(row.agent, list)
   }
-  const toFile = (row: OrcaJournalDiscoveryRow): FileWithMtime => ({
-    path: buildOrcaJournalSessionPath(dbPath, row.sessionId),
-    mtimeMs: row.mtimeMs,
-    modifiedAt: new Date(row.mtimeMs).toISOString(),
-    revision: row.lastSequence
-  })
+  const deferral = activeOrcaJournalDeferral.getStore()
+  const resolveFile = (row: OrcaJournalDiscoveryRow): FileWithMtime | null => {
+    const path = buildOrcaJournalSessionPath(dbPath, row.sessionId)
+    if (deferral && isActivelyStreamingJournalRow(row, deferral.nowMs)) {
+      // Keep active streaming sessions flagged even on interactive catch-up so subsequent searches catch new tokens.
+      deferral.deferred = true
+      if (deferral.defer) {
+        const committed = deferral.committedFile(path)
+        if (!committed) {
+          return null
+        }
+        // Keep the committed stamp so full container sweeps retain prior FTS rows without rereading mid-turn.
+        return {
+          path,
+          mtimeMs: committed.mtimeMs,
+          modifiedAt: new Date(committed.mtimeMs).toISOString(),
+          ...(committed.revision !== null ? { revision: committed.revision } : {})
+        }
+      }
+    }
+    return {
+      path,
+      mtimeMs: row.mtimeMs,
+      modifiedAt: new Date(row.mtimeMs).toISOString(),
+      revision: row.lastSequence
+    }
+  }
+  const toFiles = (selected: readonly OrcaJournalDiscoveryRow[]): FileWithMtime[] =>
+    selected.flatMap((row) => {
+      const file = resolveFile(row)
+      return file ? [file] : []
+    })
   const discoveries: SessionFileDiscovery[] = []
   for (const [agent, agentRows] of byAgent) {
     agentRows.sort((left, right) => right.mtimeMs - left.mtimeMs)
-    const files = (limited ? agentRows.slice(0, limitPerAgent) : agentRows).map(toFile)
+    const files = toFiles(limited ? agentRows.slice(0, limitPerAgent) : agentRows)
     const scopeFiles =
       limited && inScope
-        ? agentRows
-            .slice(limitPerAgent)
-            .filter((row) => inScope(row.cwd, dbPath))
-            .map(toFile)
+        ? toFiles(agentRows.slice(limitPerAgent).filter((row) => inScope(row.cwd, dbPath)))
         : undefined
     discoveries.push({
       agent,

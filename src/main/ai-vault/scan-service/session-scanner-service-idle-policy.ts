@@ -5,11 +5,7 @@ import type { AiVaultSessionSearchInit } from './session-scanner-service-protoco
 
 const MAX_DEFERRED_INVALIDATIONS = 4_096
 
-export type AiVaultSessionSearchStateTransition =
-  | 'ignored'
-  | 'active'
-  | 'settled-changed'
-  | 'settled-unchanged'
+export type AiVaultSessionSearchStateTransition = 'ignored' | 'active' | 'settled'
 
 /**
  * Hold the child while search indexing has unfinished work, then allow idle retirement once a full
@@ -22,7 +18,6 @@ export class AiVaultServiceSessionSearchHold {
   private settled = false
   private backgroundWake = false
   private epoch = 0
-  private lastSettledGeneration: number | null = null
   private lastSettledStatus: AiVaultSearchStatus | null = null
   private reconcileTimer: NodeJS.Timeout | null = null
 
@@ -69,7 +64,6 @@ export class AiVaultServiceSessionSearchHold {
     this.enabled = init.settings.enabled
     this.settled = false
     this.backgroundWake = false
-    this.lastSettledGeneration = null
     this.lastSettledStatus = null
     this.epoch += 1
     this.clearBackgroundReconcile()
@@ -85,7 +79,6 @@ export class AiVaultServiceSessionSearchHold {
     this.configured = true
     this.enabled = init.settings.enabled
     this.settled = false
-    this.lastSettledGeneration = null
     this.lastSettledStatus = null
     this.epoch += 1
     return { ...init, epoch: this.epoch }
@@ -104,18 +97,15 @@ export class AiVaultServiceSessionSearchHold {
       this.lastSettledStatus = null
       return 'active'
     }
-    const changed = this.lastSettledGeneration !== status.generation
-    this.lastSettledGeneration = status.generation
     // Never cache a status whose enabled flag disagrees with the active setting.
     this.lastSettledStatus = this.enabled && status.enabled ? status : null
-    return changed ? 'settled-changed' : 'settled-unchanged'
+    return 'settled'
   }
 
   onFault(): void {
     this.epoch += 1
     this.settled = false
     this.backgroundWake = false
-    this.lastSettledGeneration = null
     this.lastSettledStatus = null
     this.clearBackgroundReconcile()
   }
@@ -123,7 +113,6 @@ export class AiVaultServiceSessionSearchHold {
   markUnsettled(): void {
     this.settled = false
     this.backgroundWake = false
-    this.lastSettledGeneration = null
     this.lastSettledStatus = null
     this.clearBackgroundReconcile()
   }
@@ -140,7 +129,6 @@ export class AiVaultServiceSessionSearchHold {
       }
       this.settled = false
       this.backgroundWake = true
-      this.lastSettledGeneration = null
       this.lastSettledStatus = null
       wake()
     }, intervalMs)

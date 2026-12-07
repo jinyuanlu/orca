@@ -5,7 +5,6 @@ import {
 } from '../../../../shared/ai-vault/contracts/ai-vault-types'
 import { buildOrcaJournalSessionPath } from '../../../../shared/ai-vault/session-display/orca-journal-session-path'
 import { extractString } from '../../../../shared/text/trimmed-string'
-import type SyncDatabase from '../../../sqlite/sync-database'
 import { tableExists } from '../../../opencode-usage/schema-helpers'
 import { asRecord } from '../../parsing/session-record-fields'
 import {
@@ -47,20 +46,8 @@ type OrcaJournalReadArgs = {
   folderWorkspacePathsById?: Readonly<Record<string, string>>
 }
 
-function latestContextClearSequence(
-  db: SyncDatabase,
-  sessionId: string,
-  epoch: string
-): number | null {
-  const row = asRecord(db.prepare(CONTEXT_CLEAR_FLOOR_SQL).get(sessionId, epoch))
-  return typeof row?.sequence === 'number' ? row.sequence : null
-}
-
 function decodeStoredJournalMessage(
-  db: SyncDatabase,
-  hasTailTable: boolean,
-  orcaSessionId: string,
-  epoch: string,
+  tails: ReadonlyMap<string, readonly { seq: number; text: string }[]> | null,
   raw: unknown
 ): DecodedSessionMessage | null {
   if (typeof raw !== 'string') {
@@ -86,21 +73,16 @@ function decodeStoredJournalMessage(
   ) {
     return null
   }
-  const texts: string[] = []
-  for (const entry of body.blocks) {
+  const texts = body.blocks.flatMap((entry) => {
     const block = asRecord(entry)
-    if (block?.type === 'text' && typeof block.text === 'string') {
-      texts.push(block.text)
-    }
-  }
-  if (hasTailTable && body.role === 'assistant' && texts.length === 1) {
-    const tailRows = db
-      .prepare(
-        `SELECT text FROM journal_text_tail
-         WHERE session_id = ? AND epoch = ? AND item_id = ? AND seq > ? ORDER BY seq ASC`
-      )
-      .all(orcaSessionId, epoch, record.itemId, record.revision)
-    const suffix = tailRows.map((row) => String(asRecord(row)?.text ?? '')).join('')
+    return block?.type === 'text' && typeof block.text === 'string' ? [block.text] : []
+  })
+  if (tails && body.role === 'assistant' && texts.length === 1) {
+    const rev = record.revision
+    const suffix = (tails.get(record.itemId) ?? [])
+      .filter((chunk) => chunk.seq > rev)
+      .map((chunk) => chunk.text)
+      .join('')
     if (suffix) {
       texts[0] = `${texts[0]}${suffix}`
     }
@@ -162,7 +144,8 @@ function readOrcaJournalSessionSync(
       if (!parsedRecord || !provider || !isAiVaultAgent(provider)) {
         return null
       }
-      const contextFloor = latestContextClearSequence(db, args.orcaSessionId, epoch)
+      const clearRow = asRecord(db.prepare(CONTEXT_CLEAR_FLOOR_SQL).get(args.orcaSessionId, epoch))
+      const contextFloor = typeof clearRow?.sequence === 'number' ? clearRow.sequence : null
       const floorClause = contextFloor === null ? '' : ' AND sequence > ?'
       const floorParams: readonly number[] = contextFloor === null ? [] : [contextFloor]
       const countRow = asRecord(
@@ -184,13 +167,13 @@ function readOrcaJournalSessionSync(
         args.folderWorkspacePathsById
       )
       const options = asRecord(parsedRecord.options)
+      const finiteMs = (value: unknown): number =>
+        Number.isFinite(Number(value)) ? Number(value) : 0
       const createdAt = Number(parsedRecord.createdAt ?? 0)
-      const updatedAt = Number(parsedRecord.updatedAt ?? 0)
-      const lastActivity = Number(header.last_activity_at ?? 0)
       const mtimeMs = Math.max(
-        Number.isFinite(lastActivity) ? lastActivity : 0,
-        Number.isFinite(updatedAt) ? updatedAt : 0,
-        Number.isFinite(createdAt) ? createdAt : 0
+        finiteMs(header.last_activity_at),
+        finiteMs(parsedRecord.updatedAt),
+        finiteMs(parsedRecord.createdAt)
       )
       const nativeId = extractString(header.adopted_native_id) ?? args.orcaSessionId
       const includeAll = args.messages?.active === true
@@ -213,9 +196,23 @@ function readOrcaJournalSessionSync(
       updateTimeline(accumulator, timestampIso(mtimeMs))
       accumulator.messageCount = includeAll ? 0 : messageCount
 
-      const hasTailTable = tableExists(db, 'journal_text_tail')
-      const decodeRow = (payloadJson: unknown): DecodedSessionMessage | null =>
-        decodeStoredJournalMessage(db, hasTailTable, args.orcaSessionId, epoch, payloadJson)
+      const tails = new Map<string, { seq: number; text: string }[]>()
+      if (tableExists(db, 'journal_text_tail')) {
+        const tailSql =
+          'SELECT item_id, seq, text FROM journal_text_tail WHERE session_id = ? AND epoch = ? ORDER BY item_id ASC, seq ASC'
+        for (const raw of db.prepare(tailSql).all(args.orcaSessionId, epoch)) {
+          const row = asRecord(raw)
+          const id = typeof row?.item_id === 'string' ? row.item_id : null
+          const seq = Number(row?.seq)
+          if (id && Number.isFinite(seq)) {
+            const list = tails.get(id) ?? []
+            list.push({ seq, text: String(row?.text ?? '') })
+            tails.set(id, list)
+          }
+        }
+      }
+      const decodeRow = (raw: unknown): DecodedSessionMessage | null =>
+        decodeStoredJournalMessage(tails.size > 0 ? tails : null, raw)
 
       if (includeAll) {
         const rows = db

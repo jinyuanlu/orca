@@ -1,3 +1,4 @@
+import { access, constants } from 'node:fs/promises'
 import type {
   AiVaultScanIssue,
   AiVaultSession
@@ -8,6 +9,7 @@ import { locateForeignSqliteReaderEntry } from '../../../foreign-sqlite-readers/
 import { WorkerThreadRequestQueue } from '../../../worker-threads/worker-thread-request-queue'
 import { spawnWorkerThread } from '../../../worker-threads/worker-thread-spawn'
 import type { WorkerThreadFactory } from '../../../worker-threads/worker-thread-transport'
+import { throwIfAiVaultScanCancelled } from '../../scan-lifecycle/ai-vault-scan-cancellation'
 import { parseOpenCodeSqliteCaptureValue } from '../opencode/reader-transport/session-scanner-opencode-sqlite-worker-response'
 import type {
   OrcaJournalCaptureValue,
@@ -152,6 +154,41 @@ export class OrcaJournalSqliteWorkerClient {
     return parseOpenCodeSqliteCaptureValue(response.value)
   }
 
+  async hasUnsettledTurns(args: {
+    dbPath: string | undefined
+    nowMs?: number
+    signal?: AbortSignal
+  }): Promise<boolean> {
+    const { dbPath, nowMs, signal } = args
+    if (!dbPath) {
+      return false
+    }
+    try {
+      await access(dbPath, constants.R_OK)
+    } catch {
+      throwIfAiVaultScanCancelled(signal)
+      return false
+    }
+    try {
+      const response = await this.dispatch(
+        (id) => ({
+          id,
+          kind: 'orcaJournalHasUnsettled',
+          dbPath,
+          ...(nowMs !== undefined ? { nowMs } : {})
+        }),
+        PARSE_TIMEOUT_MS,
+        signal
+      )
+      return response.kind === 'orcaJournalHasUnsettled' && response.value
+    } catch (err) {
+      if (signal?.aborted) {
+        throw err
+      }
+      return false
+    }
+  }
+
   dispose(): void {
     this.requests.dispose()
   }
@@ -232,4 +269,21 @@ export async function captureOrcaJournalSessionViaWorker(args: {
   signal?: AbortSignal
 }): Promise<OrcaJournalCaptureValue> {
   return (await getOrcaJournalSqliteClient()).capture(args)
+}
+
+export async function hasUnsettledOrcaJournalTurnsViaWorker(args: {
+  dbPath: string | undefined
+  nowMs?: number
+  signal?: AbortSignal
+}): Promise<boolean> {
+  if (!args.dbPath) {
+    return false
+  }
+  try {
+    await access(args.dbPath, constants.R_OK)
+  } catch {
+    throwIfAiVaultScanCancelled(args.signal)
+    return false
+  }
+  return (await getOrcaJournalSqliteClient()).hasUnsettledTurns(args)
 }

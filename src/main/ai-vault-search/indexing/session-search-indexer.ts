@@ -7,11 +7,12 @@ import {
   type SessionSearchIndexPhase,
   type SessionSearchIndexStatus,
   type SessionSearchIndexerOptions,
-  type SessionSearchManagedStore
+  type SessionSearchManagedStore,
+  type SessionSearchReconcileOptions
 } from './session-search-indexer-options'
 import { SessionSearchDirectoryListings } from '../discovery/session-search-directory-listings'
 import { registerSessionSearchIndexConsumer } from './session-search-index-consumer'
-import { runSessionSearchPass } from './session-search-pass'
+import { SessionSearchActiveCatchup } from './session-search-active-catchup'
 import { sessionSearchHistoryCutoffMs } from '../session-search-retention-policy'
 import type { SessionSearchStateCounts } from '../storage/session-search-store-types'
 import { SessionSearchWorkerStore } from '../worker/session-search-worker-store'
@@ -60,8 +61,7 @@ export class SessionSearchIndexer {
   private readonly antigravityWorkspaceCache = new AntigravityWorkspaceSearchCache()
   private started = false
   private closed = false
-  private passing = false
-  private runningFull = false
+  private readonly activeCatchup: SessionSearchActiveCatchup
   private initialRecentPass = false
   private initialCatchupResolve: (() => void) | null = null
   private readonly initialCatchupPromise: Promise<void>
@@ -74,6 +74,7 @@ export class SessionSearchIndexer {
     this.passDeadlineMs =
       options.passDeadlineMs ??
       Math.max(1, Math.floor(this.intervalMs / DEFAULT_SESSION_SEARCH_PASS_DEADLINE_FRACTION))
+    this.activeCatchup = new SessionSearchActiveCatchup(this.clock, this.passDeadlineMs)
     this.recentPerAgent = options.recentPerAgent ?? DEFAULT_SESSION_SEARCH_RECENT_PER_AGENT
     this.fullSweepEveryCycles = Math.max(
       1,
@@ -128,18 +129,24 @@ export class SessionSearchIndexer {
   }
 
   get isPassing(): boolean {
-    return this.passing
+    return this.activeCatchup.isPassing
+  }
+
+  get hasDeferredActiveSessions(): boolean {
+    return this.activeCatchup.hasDeferredActiveSessions
+  }
+
+  catchUpActive(): Promise<boolean> {
+    return this.activeCatchup.catchUp(() => this.reconcile({ includeActive: true }), this.store)
+  }
+
+  get orcaJournalDbPath(): string | undefined {
+    return this.roots.orcaJournalDbPath
   }
 
   /** Queue a pass now; requires a started, open indexer. */
-  reconcile(options: { full?: boolean; joinInFlightFull?: boolean } = {}): Promise<void> {
-    if (this.closed) {
-      throw new Error('SessionSearchIndexer.reconcile: the indexer is closed')
-    }
-    if (!this.started) {
-      throw new Error('SessionSearchIndexer.reconcile: start() first')
-    }
-    if (options.joinInFlightFull && options.full === true && this.runningFull) {
+  reconcile(options: SessionSearchReconcileOptions = {}): Promise<void> {
+    if (this.activeCatchup.prepareReconcile(options, this.closed, this.started)) {
       return this.loop.settled
     }
     this.sweepNext ||= options.full === true
@@ -247,8 +254,7 @@ export class SessionSearchIndexer {
     // Consume the flags before awaiting so requests arriving during this pass survive.
     this.sweepNext = false
     this.drainNext = false
-    this.passing = true
-    this.runningFull = full
+    const includeActive = this.activeCatchup.beginPass(full)
     this.options.onPassStarted?.()
     let settled = false
     let queueFullSweep = false
@@ -261,17 +267,13 @@ export class SessionSearchIndexer {
         this.roots = roots
       }
       this.statCache.beginPass(this.clock.now() - SESSION_SEARCH_QUIET_FILE_MS, !scheduled)
-      const result = await runSessionSearchPass({
+      const result = await this.activeCatchup.runPass(includeActive, {
         store: this.store,
         roots: this.roots,
         full,
         skipPurge: !scheduled,
         recentPerAgent: this.recentPerAgent,
         previousRootsWithFiles: this.previousRootsWithFiles ?? undefined,
-        readDeadline: () => {
-          const startedAt = this.clock.now()
-          return () => this.clock.now() - startedAt >= this.passDeadlineMs
-        },
         statCache: this.statCache,
         listings: new SessionSearchDirectoryListings(),
         antigravityWorkspaceCache: this.antigravityWorkspaceCache,
@@ -279,7 +281,7 @@ export class SessionSearchIndexer {
       })
       if (!result.completed) {
         // Preserve previous health findings and retry the sweep after an incomplete pass.
-        this.retry(scheduled, full)
+        this.retry(scheduled, full, includeActive)
         return
       }
       this.statCache.endPass()
@@ -312,11 +314,10 @@ export class SessionSearchIndexer {
       this.resolveInitialCatchup()
     } catch (error) {
       // Retry a failed sweep rather than waiting for the periodic cadence.
-      this.retry(scheduled, full)
+      this.retry(scheduled, full, includeActive)
       throw error
     } finally {
-      this.passing = false
-      this.runningFull = false
+      this.activeCatchup.endPass()
     }
     if (settled) {
       this.options.onPassSettled?.()
@@ -331,9 +332,10 @@ export class SessionSearchIndexer {
     this.initialCatchupResolve = null
   }
 
-  private retry(scheduled: boolean, full: boolean): void {
+  private retry(scheduled: boolean, full: boolean, includeActive: boolean): void {
     this.sweepNext ||= scheduled
     this.drainNext ||= full && !scheduled
+    this.activeCatchup.retryPass(includeActive)
   }
 
   private cutoffMs(): number | null {
