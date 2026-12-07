@@ -220,7 +220,7 @@ export async function stageAntigravitySessionMigration(
   return move
     ? async () => {
         assertCurrent?.()
-        if (done) {
+        if (done || !dbResult) {
           return
         }
         const brainsToRemove: { path: string; snap: string }[] = []
@@ -231,10 +231,13 @@ export async function stageAntigravitySessionMigration(
         }
         assertCurrent?.()
         done = true
+        const committedDb = dbResult
+        brainSnaps.length = 0
+        dbResult = undefined
         // Clear marker first so an interrupted cleanup never overwrites the live slot on retry.
         await fs.rm(marker, { force: true }).catch(() => undefined)
-        if ((await snapDb(srcDir, convId)) === dbResult.snap) {
-          const [mainDb, ...sidecars] = dbResult.files
+        if ((await snapDb(srcDir, convId)) === committedDb.snap) {
+          const [mainDb, ...sidecars] = committedDb.files
           let mainRemoved = false
           if (mainDb) {
             try {

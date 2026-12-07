@@ -57,6 +57,7 @@ export async function copyAcpConversation(
   let result: AiVaultConversationCopy
   let launchEnv: Record<string, string>
   let release: (() => Promise<void>) | undefined
+  let closeProven = true
   try {
     try {
       signal.throwIfAborted()
@@ -98,7 +99,9 @@ export async function copyAcpConversation(
         assertCurrent: () => signal.throwIfAborted()
       })
       signal.throwIfAborted()
-      connection = acpReleaseWithChild(deps.connect, launch.release)(
+      const connectRelease = release
+      release = undefined
+      connection = acpReleaseWithChild(deps.connect, connectRelease)(
         {
           command: launch.command,
           args: copySlot ? [...launch.args, ...copySlot.args] : launch.args,
@@ -122,10 +125,16 @@ export async function copyAcpConversation(
         throw new Error('The agent returned the original conversation instead of a copy.')
       }
       if (copySlot) {
-        if (!(await connection.close().catch(() => false))) {
+        const closing = connection
+        connection = null
+        if (!(await closing.close().catch(() => false))) {
+          closeProven = false
+          deps.logger?.warn('ACP conversation copy child exit is unproven; retained for cleanup', {
+            scope: 'acp-conversation-copy',
+            sessionId: input.identity.sessionId
+          })
           throw new Error('Could not stop the copy process before finalizing the conversation.')
         }
-        connection = null
         await copySlot.finalize(sessionId)
       }
       const filePath =
@@ -198,12 +207,15 @@ export async function copyAcpConversation(
     if (!connection) {
       await release?.().catch(() => undefined)
     } else if (!(await connection.close().catch(() => false))) {
+      closeProven = false
       deps.logger?.warn('ACP conversation copy child exit is unproven; retained for cleanup', {
         scope: 'acp-conversation-copy',
         sessionId: input.identity.sessionId
       })
     }
-    await copySlot?.cleanup().catch(() => undefined)
+    if (closeProven) {
+      await copySlot?.cleanup().catch(() => undefined)
+    }
   }
 }
 
