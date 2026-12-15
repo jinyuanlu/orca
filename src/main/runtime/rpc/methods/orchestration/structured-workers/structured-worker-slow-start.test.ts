@@ -13,6 +13,15 @@ import {
 import { observeStructuredSession } from '../../../../orchestration/terminal-authority/structured-sessions/structured-worker-authority'
 import { sendStructuredWorkerPreamble } from './orchestration-structured-worker-session'
 import type * as AwakeClock from '../../../../../power/awake-clock'
+import type { StructuredAgentSessionRequestFailure } from '../../../../../native-chat/agent-session-wire/observations/structured-agent-session-request-failures'
+import { OrchestrationDb } from '../../../../orchestration/db/orchestration-db'
+import { escalateChatWorkerError } from '../../../../orchestration/workers/turn-stops/chat-worker-error-escalation'
+import {
+  mintStructuredWorkerHandle,
+  mintStructuredWorkerPaneKey,
+  structuredWorkerIdentities,
+  structuredWorkerProcessIncarnation
+} from '../../../../orchestration/terminal-authority/structured-sessions/structured-worker-identity'
 
 // The startup ceiling reads this clock; pinning it keeps a loaded runner from passing the ceiling before the send budget ends.
 let pinnedNow: number | null = null
@@ -22,9 +31,11 @@ vi.mock('../../../../../power/awake-clock', async (importOriginal) => {
 })
 
 let rig: QueuedMessageTestRig | null = null
+const HANDLE = mintStructuredWorkerHandle()
 
 afterEach(async () => {
   pinnedNow = null
+  structuredWorkerIdentities.forget(HANDLE)
   setStructuredAgentSessionHost(null)
   await rig?.dispose()
   rig = null
@@ -135,5 +146,67 @@ describe('a structured worker whose agent is slow to start', () => {
     rig = current
     setStructuredAgentSessionHost(current.host)
     expect(await sendBrief(current)).toBe('pending')
+  })
+
+  it.each([
+    { retry: false, state: 'failed' },
+    { retry: true, state: 'ready' }
+  ])('settles a ready worker whose brief the ceiling rejected (retry: $retry)', async (c) => {
+    const db = new OrchestrationDb(':memory:')
+    const runId = db.createRun({
+      objective: 'o',
+      coordinatorHandle: 'term_coordinator',
+      coordinatorPaneKey: 'tab_coordinator:11111111-1111-4111-8111-111111111111'
+    }).id
+    const { dispatch } = db.createStartingWorkerDispatch({
+      creator: { kind: 'system' },
+      maxDepth: 10,
+      taskId: db.createTask({ spec: 's', runId }).id,
+      startOptions: {}
+    })
+    db.prepareStartingWorkerAuthority({
+      dispatchId: dispatch.id,
+      handle: HANDLE,
+      paneKey: mintStructuredWorkerPaneKey(SESSION),
+      processIncarnation: structuredWorkerProcessIncarnation(SESSION),
+      hostScope: JSON.stringify({ kind: 'local', hostId: 'local' }),
+      worktreeId: 'workspace-1',
+      terminalOwnership: 'created',
+      effects: [],
+      setupState: 'not_applicable'
+    })
+    const failures: StructuredAgentSessionRequestFailure[] = []
+    pinnedNow = 0
+    const current = await createQueuedMessageTestRig({
+      starting: true,
+      restartable: true,
+      hostDeps: { startupLimits: { ceilingMs: 300 }, onRequestFailure: (f) => failures.push(f) }
+    })
+    rig = current
+    setStructuredAgentSessionHost(current.host)
+    expect(await sendBrief(current)).toBe('starting')
+    db.markWorkerDispatchReady(dispatch.id)
+    pinnedNow = 300
+    await eventually(() => expect(failures).toHaveLength(1))
+    const { sessions } = current.host.collaboratorsForTests()
+    expect(sessions.get(SESSION)?.lastEndedChild?.reason).toBe('startup-ceiling')
+    if (c.retry) {
+      // An in-place retry brings the agent up before the rejection is reconciled.
+      expect((await current.send('retry').result).ok).toBe(true)
+      await current.proveStart()
+    }
+    await escalateChatWorkerError(
+      failures[0],
+      { getDb: () => db, notify: vi.fn(), retryGoneReport: vi.fn(), isWaitingForMail: () => false },
+      {
+        runtimeId: 'runtime-1',
+        settledRun: () => null,
+        runLiveness: async () => 'unverifiable',
+        idleNow: (id) => !current.host.agentRunning(id)
+      }
+    )
+    expect(db.getWorkerDispatch(dispatch.id)?.state).toBe(c.state)
+    expect(db.getDispatchContextById(dispatch.id)?.status).toBe(c.retry ? 'dispatched' : 'failed')
+    expect(db.getUnreadRunMailbox(runId, 20, ['escalation'])).toHaveLength(1)
   })
 })

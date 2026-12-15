@@ -37,8 +37,10 @@ export function createStructuredAgentSessionStopStartingChild(
         ) {
           return
         }
+        // Names the startup ceiling on this session's provider-exit record.
         await stopStructuredAgentSessionAgentUnderSerialize(host.context(), sessionId, {
-          cause: 'host-stop'
+          cause: 'host-stop',
+          reason: 'startup-ceiling'
         })
       })
       .catch((error: unknown) =>

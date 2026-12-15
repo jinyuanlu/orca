@@ -160,6 +160,25 @@ export function observeWorkerEnd(
   }
 }
 
+/** A worker whose agent is proven gone with its work undone: its Dispatch fails, saying why. */
+export function endExitedWorker(
+  db: OrchestrationDb,
+  runtimeId: string,
+  { dispatch, from }: { dispatch: DispatchContextRow; from: string },
+  end: { fence: string; error: string; cause: string },
+  deps: WorkerTurnStopReportDeps
+): void {
+  const options = { workerProcessExited: true, terminationReason: 'exited' } as const
+  const gone = { reason: 'exited', cause: end.cause, lastOutput: undefined } as const
+  observeWorkerEnd(
+    db,
+    runtimeId,
+    dispatch,
+    { ...end, from, options, processExited: true, gone },
+    deps
+  )
+}
+
 export function armPendingGoneReportRetry(
   db: OrchestrationDb,
   dispatchId: string,

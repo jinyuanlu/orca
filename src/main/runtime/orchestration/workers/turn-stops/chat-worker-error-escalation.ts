@@ -12,7 +12,8 @@ import {
   isSenderOwnRejection,
   REPEATABLE_START_FAILURES
 } from './chat-worker-error-words'
-import { readChatRequestError, unrecordedChatRequestError } from './chat-request-error-read'
+import { readChatRequestFailure, unrecordedChatRequestError } from './chat-request-error-read'
+import { agentSubmissionNeverHandedOver } from '../../../../../shared/agent-session/requests/agent-did-not-start'
 import type { OrchestrationDb } from '../../db/orchestration-db'
 import type { DispatchContextRow } from '../../db/orchestration-records'
 import { observeWorker } from './worker-presence-report'
@@ -39,7 +40,7 @@ import { readChatWorkerUsageLimitAfterSwitch } from './chat-worker-usage-limit-r
 import { parsePayload } from './chat-worker-usage-limit-stall-report'
 import { dispatchReportMailbox } from '../reports/dispatch-report-mailbox'
 import { BACKGROUND_WAKE_SENDER } from '../../../../../shared/orchestration/mailbox/background-wake-sender'
-import { observeWorkerEnd } from '../lifecycle/worker-exit-observation'
+import { endExitedWorker } from '../lifecycle/worker-exit-observation'
 
 type ChatWorkerDispatch = { dispatch: DispatchContextRow; from: string }
 
@@ -152,15 +153,15 @@ export async function escalateChatWorkerError(
     const seen = new Map(
       targets.map(({ dispatch }) => [dispatch.id, readWorkerPresence(db, dispatch.id)?.generation])
     )
-    const error = await readChatRequestError(request).catch((error: unknown) => {
+    const { error, submission } = await readChatRequestFailure(request).catch((error: unknown) => {
       if (error instanceof AgentSessionJournalError && error.code === 'journal_closed') {
-        return null
+        return { error: null, submission: undefined }
       }
       if (!request.death?.rootGone) {
         throw error
       }
       // Committed journal details can be unavailable even though the host proved this exit.
-      return unrecordedChatRequestError(request)
+      return { error: unrecordedChatRequestError(request), submission: undefined }
     })
     if (!error || isSenderOwnRejection(error)) {
       return
@@ -222,30 +223,23 @@ export async function escalateChatWorkerError(
       ) {
         continue
       }
-      if (
-        ended &&
-        restart &&
-        startedEarlier(dispatch.id) &&
-        // A newer run since the failure is not the one proven exited.
-        restart.settledRun(request.sessionId) === failedRun &&
-        restart.idleNow(request.sessionId)
-      ) {
-        observeWorkerEnd(
+      // A newer run since the failure is not the one proven exited.
+      const restartFailed =
+        ended && startedEarlier(dispatch.id) && restart?.settledRun(request.sessionId) === failedRun
+      // A send no agent took, from a worker that never ran a turn, is its lost brief.
+      const briefLost =
+        !!submission && agentSubmissionNeverHandedOver(submission) && !seen.get(dispatch.id)
+      // A retry under way keeps the Dispatch.
+      if (restart && (restartFailed || briefLost) && restart.idleNow(request.sessionId)) {
+        const end = restartFailed
+          ? { fence: 'restart-failed', cause: `its agent couldn't restart: ${text}` }
+          : { fence: 'brief-undelivered', cause: `its agent never took its brief: ${text}` }
+        const fence = `${end.fence}:${request.sessionId}`
+        endExitedWorker(
           db,
           restart.runtimeId,
-          dispatch,
-          {
-            fence: `restart-failed:${request.sessionId}`,
-            from,
-            error: text,
-            options: { workerProcessExited: true, terminationReason: 'exited' },
-            processExited: true,
-            gone: {
-              reason: 'exited',
-              cause: `its agent couldn't restart: ${text}`,
-              lastOutput: undefined
-            }
-          },
+          { dispatch, from },
+          { ...end, fence, error: text },
           deps
         )
         continue
